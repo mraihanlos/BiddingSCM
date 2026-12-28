@@ -1,0 +1,6 @@
+{
+  "name": "PO Bid Analysis & Negotiation Suite",
+  "description": "Local-first Supply Chain Management bidding, quotation comparison, negotiation tracking, and Purchase Order award workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
