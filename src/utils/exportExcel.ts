@@ -334,8 +334,8 @@ export async function exportBidCaseToExcel(
     const tLtr = colLetter(tCol);
     const isWinnerCol = singleWinnerId === vendor.id;
     const vt = evaluation.vendorTotals[vendor.id];
-    const discountAmt = parseDiscountAmount(vendor.terms.discount, vt?.subtotalItems ?? 0);
-    const transportAmt = parseTransportCost(vendor.terms.transportationCosts);
+    const discountAmt = vt?.discountAmount ?? parseDiscountAmount(vendor.terms.discount, vt?.subtotalItems ?? 0, vendor.fixedDiscountRule);
+    const transportAmt = vt?.transportAmount ?? parseTransportCost(vendor.terms.transportationCosts);
 
     ws.getCell(netRow, uCol).value = 'NET';
     ws.getCell(netRow, uCol).alignment = { horizontal: 'center' };

@@ -3,6 +3,20 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  bulkImportForUid,
+  deleteBidCaseForUid,
+  deleteVendorDirectoryForUid,
+  getOrCreateUser,
+  getUserSettingsForUid,
+  listBidCasesForUid,
+  listVendorDirectoryForUid,
+  upsertBidCaseForUid,
+  upsertUserSettingsForUid,
+  upsertVendorDirectoryForUid,
+} from './src/db/queries.ts';
+import type { AppSettings, BidCase, VendorDirectoryEntry } from './src/types/bid.ts';
 
 dotenv.config();
 
@@ -286,6 +300,183 @@ ${text?.trim() ? `\nQuotation Text:\n${text.trim()}` : ''}`;
     } catch (err) {
       const { status, message } = getErrorMessage(err);
       return res.status(status).json({ error: message });
+    }
+  });
+
+  // Protected Cloud SQL API routes (Firebase ID token verified on every request)
+  app.get('/api/db/bootstrap', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const displayName = typeof req.user!.name === 'string' ? req.user!.name : '';
+      await getOrCreateUser(uid, email, displayName);
+      const [cases, vendors, settings] = await Promise.all([
+        listBidCasesForUid(uid),
+        listVendorDirectoryForUid(uid),
+        getUserSettingsForUid(uid),
+      ]);
+      return res.json({ cases, vendors, settings });
+    } catch (error: unknown) {
+      console.error('Failed to load user workspace data:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/db/import', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const displayName = typeof req.user!.name === 'string' ? req.user!.name : '';
+      const body = req.body as {
+        cases?: BidCase[];
+        vendors?: VendorDirectoryEntry[];
+        settings?: AppSettings;
+      };
+
+      const cases = Array.isArray(body.cases)
+        ? body.cases.filter((c) => c && typeof c.id === 'string' && c.id.trim().length > 0).slice(0, 100)
+        : [];
+      const vendors = Array.isArray(body.vendors)
+        ? body.vendors
+            .filter(
+              (v) =>
+                v &&
+                typeof v.id === 'string' &&
+                v.id.trim().length > 0 &&
+                typeof v.vendorName === 'string' &&
+                v.vendorName.trim().length > 0,
+            )
+            .slice(0, 500)
+        : [];
+
+      await bulkImportForUid(uid, email, displayName, cases, vendors, body.settings);
+      const [syncedCases, syncedVendors, syncedSettings] = await Promise.all([
+        listBidCasesForUid(uid),
+        listVendorDirectoryForUid(uid),
+        getUserSettingsForUid(uid),
+      ]);
+      return res.json({ cases: syncedCases, vendors: syncedVendors, settings: syncedSettings });
+    } catch (error: unknown) {
+      console.error('Failed to import local records:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.put('/api/db/cases/:caseKey', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const displayName = typeof req.user!.name === 'string' ? req.user!.name : '';
+      const caseKey = String(req.params.caseKey || '').trim();
+      const { bidCase } = req.body as { bidCase?: BidCase };
+
+      if (!caseKey || caseKey.length > 128) {
+        return res.status(400).json({ error: 'Invalid case identifier.' });
+      }
+      if (!bidCase || typeof bidCase !== 'object' || !Array.isArray(bidCase.items) || !Array.isArray(bidCase.vendors)) {
+        return res.status(400).json({ error: 'Invalid bid case payload.' });
+      }
+
+      const saved = await upsertBidCaseForUid(uid, email, displayName, {
+        ...bidCase,
+        id: caseKey,
+      });
+      return res.json({ bidCase: saved });
+    } catch (error: unknown) {
+      console.error('Failed to save bid case:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.delete('/api/db/cases/:caseKey', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const caseKey = String(req.params.caseKey || '').trim();
+      if (!caseKey || caseKey.length > 128) {
+        return res.status(400).json({ error: 'Invalid case identifier.' });
+      }
+      await deleteBidCaseForUid(uid, caseKey);
+      return res.json({ deleted: true });
+    } catch (error: unknown) {
+      console.error('Failed to delete bid case:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.put('/api/db/vendors/:vendorKey', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const displayName = typeof req.user!.name === 'string' ? req.user!.name : '';
+      const vendorKey = String(req.params.vendorKey || '').trim();
+      const { entry } = req.body as { entry?: VendorDirectoryEntry };
+
+      if (!vendorKey || vendorKey.length > 128) {
+        return res.status(400).json({ error: 'Invalid vendor identifier.' });
+      }
+      if (!entry || typeof entry.vendorName !== 'string' || !entry.vendorName.trim()) {
+        return res.status(400).json({ error: 'Vendor name is required.' });
+      }
+
+      const saved = await upsertVendorDirectoryForUid(uid, email, displayName, {
+        id: vendorKey,
+        vendorName: entry.vendorName,
+        pic: typeof entry.pic === 'string' ? entry.pic : '',
+        vendorMail: typeof entry.vendorMail === 'string' ? entry.vendorMail : '',
+        updatedAt: entry.updatedAt || new Date().toISOString(),
+      });
+      return res.json({ entry: saved });
+    } catch (error: unknown) {
+      console.error('Failed to save vendor entry:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.delete('/api/db/vendors/:vendorKey', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const vendorKey = String(req.params.vendorKey || '').trim();
+      if (!vendorKey || vendorKey.length > 128) {
+        return res.status(400).json({ error: 'Invalid vendor identifier.' });
+      }
+      await deleteVendorDirectoryForUid(uid, vendorKey);
+      return res.json({ deleted: true });
+    } catch (error: unknown) {
+      console.error('Failed to delete vendor entry:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.put('/api/db/settings', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const displayName = typeof req.user!.name === 'string' ? req.user!.name : '';
+      const { settings } = req.body as { settings?: AppSettings };
+
+      if (!settings || typeof settings !== 'object') {
+        return res.status(400).json({ error: 'Invalid settings payload.' });
+      }
+
+      const saved = await upsertUserSettingsForUid(uid, email, displayName, settings);
+      return res.json({ settings: saved });
+    } catch (error: unknown) {
+      console.error('Failed to save settings:', error);
+      const message =
+        error instanceof Error ? error.message : 'Database request failed. Please try again later.';
+      return res.status(500).json({ error: message });
     }
   });
 

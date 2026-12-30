@@ -11,6 +11,8 @@ import type {
   AppSettings,
   BidCase,
   EvaluationSummary,
+  FixedDiscountCondition,
+  FixedDiscountRule,
   LineItem,
   VendorCommercialTerms,
   VendorDirectoryEntry,
@@ -19,8 +21,11 @@ import {
   computeVendorLineTotal,
   formatIdr,
   formatPercent,
+  formatUnitPrice,
   formatUsd,
   getDisplayRowNumbers,
+  getVendorSelectionWarnings,
+  parseNumericCurrency,
   parseQuoteUnitPrice,
 } from '../utils/calculations';
 import { DateFieldWithCalendar } from './DateFieldWithCalendar';
@@ -48,15 +53,15 @@ const COMMERCIAL_TERM_ROWS: Array<{
     label: 'Term of Payment:',
     placeholder: '30 working days after receive goods and invoice',
   },
-  { key: 'discount', label: 'Discount:', placeholder: 'e.g. 5% or 50,000' },
+  { key: 'discount', label: 'Discount:', placeholder: 'e.g. 5%, 500rb, or Rp 50.000' },
   { key: 'warranty', label: 'Warranty:', placeholder: 'e.g. 6 months' },
   { key: 'validityOffers', label: 'Validity Offers:', placeholder: 'e.g. 30 days' },
-  { key: 'transportationCosts', label: 'Transportation costs:', placeholder: 'Included or IDR' },
+  { key: 'transportationCosts', label: 'Transportation costs:', placeholder: 'Included, 500rb, or Rp 500.000' },
 ];
 
 /**
- * Formatted IDR currency cell input: displays #,##0 (or NQ) when unfocused,
- * and allows raw numeric or "NQ" typing when focused.
+ * Formatted IDR currency cell input: displays formatted numbers (preserving decimals),
+ * "NQ", or flags unreadable raw text without silently wiping it to 0.
  */
 interface CurrencyCellInputProps {
   value: string;
@@ -84,19 +89,24 @@ const CurrencyCellInput: React.FC<CurrencyCellInputProps> = ({
   const [focused, setFocused] = useState(false);
 
   const parsed = parseQuoteUnitPrice(value);
+  const isInvalid = parsed.kind === 'invalid' || (!allowNq && parsed.kind === 'nq');
   const displayValue = focused
     ? value
-    : parsed.kind === 'nq'
+    : parsed.kind === 'nq' && allowNq
       ? 'NQ'
       : parsed.kind === 'number'
-        ? formatIdr(parsed.value, true)
-        : '';
+        ? formatUnitPrice(parsed.value, true)
+        : isInvalid
+          ? value
+          : '';
 
   return (
     <input
       type="text"
-      inputMode={allowNq ? 'text' : 'numeric'}
+      inputMode="text"
       aria-label={ariaLabel}
+      aria-invalid={isInvalid || undefined}
+      title={isInvalid ? `Unreadable price value: "${value}". Enter a valid number${allowNq ? ' or NQ' : ''}.` : undefined}
       data-grid-row={gridRow}
       data-grid-col={gridCol}
       onFocus={(e) => {
@@ -109,6 +119,87 @@ const CurrencyCellInput: React.FC<CurrencyCellInputProps> = ({
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
       className={className}
+    />
+  );
+};
+
+/**
+ * OE Unit Price cell input that preserves raw text during typing and parses locale-aware numbers
+ * (e.g. "125000,50" -> 125000.5) without silently turning unreadable text into 0.
+ */
+interface OeCurrencyCellInputProps {
+  numericValue: number;
+  ariaLabel: string;
+  gridRow?: number;
+  gridCol?: number;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onCommitNumber: (val: number) => void;
+  className?: string;
+}
+
+const OeCurrencyCellInput: React.FC<OeCurrencyCellInputProps> = ({
+  numericValue,
+  ariaLabel,
+  gridRow,
+  gridCol,
+  onKeyDown,
+  onCommitNumber,
+  className = '',
+}) => {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState<string>(numericValue === 0 ? '' : String(numericValue));
+  const [invalidDraft, setInvalidDraft] = useState(false);
+
+  useEffect(() => {
+    if (!focused && !invalidDraft) {
+      setDraft(numericValue === 0 ? '' : String(numericValue));
+    }
+  }, [numericValue, focused, invalidDraft]);
+
+  const handleChange = (raw: string) => {
+    setDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-') {
+      setInvalidDraft(false);
+      onCommitNumber(0);
+      return;
+    }
+    const parsed = parseNumericCurrency(trimmed);
+    if (parsed !== null) {
+      setInvalidDraft(false);
+      onCommitNumber(parsed);
+    } else {
+      setInvalidDraft(true);
+    }
+  };
+
+  const displayValue = focused
+    ? draft
+    : invalidDraft
+      ? draft
+      : numericValue === 0
+        ? ''
+        : formatUnitPrice(numericValue, true);
+
+  return (
+    <input
+      type="text"
+      inputMode="text"
+      aria-label={ariaLabel}
+      aria-invalid={invalidDraft || undefined}
+      title={invalidDraft ? `Unreadable OE price: "${draft}". Enter a valid number.` : undefined}
+      data-grid-row={gridRow}
+      data-grid-col={gridCol}
+      onFocus={(e) => {
+        setFocused(true);
+        requestAnimationFrame(() => e.target.select());
+      }}
+      onBlur={() => setFocused(false)}
+      onKeyDown={onKeyDown}
+      value={displayValue}
+      onChange={(e) => handleChange(e.target.value)}
+      placeholder="-"
+      className={`${className} ${invalidDraft ? 'text-rose-700 font-semibold' : ''}`}
     />
   );
 };
@@ -215,6 +306,11 @@ export const BidSheet: React.FC<BidSheetProps> = ({
   onAutoFillJustifications,
 }) => {
   const tableRef = useRef<HTMLTableElement>(null);
+  const [pendingVendorWarning, setPendingVendorWarning] = useState<{
+    vendorId: string;
+    vendorName: string;
+    reasons: string[];
+  } | null>(null);
   const rowNumbers = getDisplayRowNumbers(bidCase.items);
 
   // Single winner highlights full column; multiple winners highlight their awarded item cells
@@ -261,11 +357,14 @@ export const BidSheet: React.FC<BidSheetProps> = ({
     });
   };
 
-  const toggleVendorAllItems = (vendorId: string) => {
+  const applyVendorAllItemsToggle = (vendorId: string) => {
     onUpdateCase((prev) => {
       const quotableIds = new Set(
         prev.items
-          .filter((it) => parseQuoteUnitPrice(it.quotes[vendorId]?.unitPrice).kind !== 'nq')
+          .filter((it) => {
+            const parsed = parseQuoteUnitPrice(it.quotes[vendorId]?.unitPrice);
+            return parsed.kind === 'number' && parsed.value > 0;
+          })
           .map((it) => it.id)
       );
       if (quotableIds.size === 0) return prev;
@@ -292,6 +391,34 @@ export const BidSheet: React.FC<BidSheetProps> = ({
         items: nextItems,
       };
     });
+  };
+
+  const toggleVendorAllItems = (vendorId: string) => {
+    const quotableItems = bidCase.items.filter((it) => {
+      const parsed = parseQuoteUnitPrice(it.quotes[vendorId]?.unitPrice);
+      return parsed.kind === 'number' && parsed.value > 0;
+    });
+    if (quotableItems.length === 0) return;
+
+    const allSelected = quotableItems.every(
+      (it) => getEffectiveAwardedVendorId(it, bidCase) === vendorId
+    );
+
+    // Only warn when selecting an incomplete/unclear vendor, not when unselecting
+    if (!allSelected) {
+      const warn = getVendorSelectionWarnings(bidCase, evaluation, vendorId);
+      if (warn.needsWarning) {
+        const vendor = bidCase.vendors.find((v) => v.id === vendorId);
+        setPendingVendorWarning({
+          vendorId,
+          vendorName: vendor?.name || 'Selected vendor',
+          reasons: warn.reasons,
+        });
+        return;
+      }
+    }
+
+    applyVendorAllItemsToggle(vendorId);
   };
 
   // Smooth spreadsheet keyboard navigation (Enter, ArrowUp, ArrowDown, ArrowLeft, ArrowRight)
@@ -371,10 +498,11 @@ export const BidSheet: React.FC<BidSheetProps> = ({
             : rawValue;
         const nextParsed = parseQuoteUnitPrice(rawValue);
         const currentWinner = getEffectiveAwardedVendorId(it, prev);
+        const canRemainAwarded = nextParsed.kind === 'number' && nextParsed.value > 0;
         return {
           ...it,
           awardedVendorId:
-            nextParsed.kind === 'nq' && currentWinner === vendorId ? '' : it.awardedVendorId,
+            !canRemainAwarded && currentWinner === vendorId ? '' : it.awardedVendorId,
           quotes: {
             ...it.quotes,
             [vendorId]: {
@@ -498,6 +626,15 @@ export const BidSheet: React.FC<BidSheetProps> = ({
       ...prev,
       vendors: prev.vendors.map((v) =>
         v.id === vendorId ? { ...v, terms: { ...v.terms, [key]: value } } : v
+      ),
+    }));
+  };
+
+  const updateVendorFixedDiscountRule = (vendorId: string, rule: FixedDiscountRule) => {
+    onUpdateCase((prev) => ({
+      ...prev,
+      vendors: prev.vendors.map((v) =>
+        v.id === vendorId ? { ...v, fixedDiscountRule: rule } : v
       ),
     }));
   };
@@ -745,9 +882,10 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                 const isFullWinnerCol = singleWinnerId === vendor.id;
                 const awardEntry = awardEntryByVendor.get(vendor.id);
                 const hasAnyAward = Boolean(awardEntry && awardEntry.itemIds.length > 0);
-                const quotableItems = bidCase.items.filter(
-                  (it) => parseQuoteUnitPrice(it.quotes[vendor.id]?.unitPrice).kind !== 'nq'
-                );
+                const quotableItems = bidCase.items.filter((it) => {
+                  const parsed = parseQuoteUnitPrice(it.quotes[vendor.id]?.unitPrice);
+                  return parsed.kind === 'number' && parsed.value > 0;
+                });
                 const selectedCount = quotableItems.filter(
                   (it) => getEffectiveAwardedVendorId(it, bidCase) === vendor.id
                 ).length;
@@ -810,7 +948,17 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                       {vt && !vt.isComplete && (
                         <span className="inline-flex items-center gap-0.5 text-amber-800 font-semibold">
                           <AlertTriangle className="w-2.5 h-2.5" />
-                          {vt.nqCount > 0 ? `${vt.nqCount} NQ` : 'Incomplete'}
+                          {vt.invalidPriceCount > 0
+                            ? `${vt.invalidPriceCount} Invalid`
+                            : vt.nqCount > 0
+                              ? `${vt.nqCount} NQ`
+                              : 'Incomplete'}
+                        </span>
+                      )}
+                      {vt && vt.hasUnclearTerms && (
+                        <span className="inline-flex items-center gap-0.5 text-amber-900 font-semibold">
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                          Unclear term
                         </span>
                       )}
                     </div>
@@ -951,19 +1099,15 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                     />
                   </td>
 
-                  {/* OE Unit Price (editable, formatted #,##0) */}
+                  {/* OE Unit Price (editable, locale-aware) */}
                   <td className="px-1.5 py-1 align-middle bg-white">
-                    <CurrencyCellInput
+                    <OeCurrencyCellInput
                       ariaLabel={`OE unit price row ${rowIdx + 1}`}
                       gridRow={rowIdx}
                       gridCol={3}
                       onKeyDown={handleCellKeyDown}
-                      value={item.oeUnitPrice === 0 ? '' : String(item.oeUnitPrice)}
-                      onChange={(raw) => {
-                        const cleaned = raw.replace(/[^0-9.]/g, '');
-                        updateItemField(item.id, 'oeUnitPrice', cleaned ? Number(cleaned) : 0);
-                      }}
-                      placeholder="-"
+                      numericValue={item.oeUnitPrice}
+                      onCommitNumber={(val) => updateItemField(item.id, 'oeUnitPrice', val)}
                       className="bid-sheet-cell-input text-right font-num text-[11px] py-0.5"
                     />
                   </td>
@@ -986,6 +1130,8 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                       lowestUnit !== null &&
                       parsed.value === lowestUnit;
                     const isNq = parsed.kind === 'nq';
+                    const isInvalid = parsed.kind === 'invalid';
+                    const canAwardItem = parsed.kind === 'number' && parsed.value > 0;
 
                     const initParsed = parseQuoteUnitPrice(cell.initialUnitPrice);
                     let initDiffPct: number | null = null;
@@ -1003,11 +1149,13 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                       <React.Fragment key={`${item.id}-${vendor.id}`}>
                         <td
                           className={`px-1.5 py-1 align-middle ${
-                            isWinnerCell
-                              ? 'bg-[#FEF08A] winner-col-cell'
-                              : isNq
-                                ? 'bg-amber-50/80'
-                                : 'bg-white'
+                            isInvalid
+                              ? 'bg-rose-50 ring-1 ring-inset ring-rose-400'
+                              : isWinnerCell
+                                ? 'bg-[#FEF08A] winner-col-cell'
+                                : isNq
+                                  ? 'bg-amber-50/80'
+                                  : 'bg-white'
                           }`}
                         >
                           <CurrencyCellInput
@@ -1020,15 +1168,22 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                             onChange={(raw) => updateQuotePrice(item.id, vendor.id, raw)}
                             placeholder="0 or NQ"
                             className={`bid-sheet-cell-input font-num text-[11px] py-0.5 ${
-                              isNq
-                                ? 'text-center font-bold text-amber-800'
-                                : 'text-right text-slate-900'
+                              isInvalid
+                                ? 'text-center font-semibold text-rose-700'
+                                : isNq
+                                  ? 'text-center font-bold text-amber-800'
+                                  : 'text-right text-slate-900'
                             }`}
                           />
+                          {isInvalid && (
+                            <div className="no-print text-[9px] font-sans font-semibold text-rose-700 text-center leading-tight">
+                              Invalid price
+                            </div>
+                          )}
                           {showVariance && initDiffPct !== null && initParsed.kind === 'number' && (
                             <div className="no-print text-[9px] font-num text-right leading-tight text-slate-600 whitespace-nowrap">
                               <span className="line-through mr-1">
-                                {formatIdr(initParsed.value)}
+                                {formatUnitPrice(initParsed.value)}
                               </span>
                               <span
                                 className={
@@ -1044,44 +1199,54 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                         </td>
                         <td
                           className={`px-1.5 py-1 align-middle font-num whitespace-nowrap ${
-                            isWinnerCell
-                              ? 'bg-[#FEF08A] winner-col-cell'
-                              : isNq
-                                ? 'bg-amber-100/80 readonly-cell'
-                                : 'bg-slate-200 text-slate-900 readonly-cell'
+                            isInvalid
+                              ? 'bg-rose-100/70 readonly-cell'
+                              : isWinnerCell
+                                ? 'bg-[#FEF08A] winner-col-cell'
+                                : isNq
+                                  ? 'bg-amber-100/80 readonly-cell'
+                                  : 'bg-slate-200 text-slate-900 readonly-cell'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1.5">
                             <input
                               type="checkbox"
                               checked={isItemAwardedHere}
-                              disabled={isNq}
+                              disabled={!canAwardItem}
                               aria-label={`Award row ${rowIdx + 1} (${item.description || 'item'}) to ${vendor.name}`}
                               title={
-                                isNq
-                                  ? `${vendor.name} quoted NQ for this item`
-                                  : isItemAwardedHere
-                                    ? `Unselect ${vendor.name} for row ${rowIdx + 1}`
-                                    : `Select ${vendor.name} as winner for row ${rowIdx + 1}`
+                                isInvalid
+                                  ? `${vendor.name} has an unreadable price for this item`
+                                  : isNq
+                                    ? `${vendor.name} quoted NQ for this item`
+                                    : !canAwardItem
+                                      ? `${vendor.name} has no valid price for this item`
+                                      : isItemAwardedHere
+                                        ? `Unselect ${vendor.name} for row ${rowIdx + 1}`
+                                        : `Select ${vendor.name} as winner for row ${rowIdx + 1}`
                               }
                               onChange={() => toggleItemVendorAward(item.id, vendor.id)}
                               className={`no-print w-3.5 h-3.5 accent-blue-700 shrink-0 ${
-                                isNq ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'
+                                !canAwardItem ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'
                               }`}
                             />
                             <div
                               className={`flex-1 ${
-                                lineTotal === 'NQ'
-                                  ? 'text-center font-bold text-amber-800'
-                                  : 'text-right'
+                                lineTotal === 'INVALID'
+                                  ? 'text-center font-bold text-rose-700'
+                                  : lineTotal === 'NQ'
+                                    ? 'text-center font-bold text-amber-800'
+                                    : 'text-right'
                               }`}
                             >
                               <div>
-                                {lineTotal === 'NQ'
-                                  ? 'NQ'
-                                  : lineTotal === null
-                                    ? '-'
-                                    : formatIdr(lineTotal)}
+                                {lineTotal === 'INVALID'
+                                  ? 'Invalid'
+                                  : lineTotal === 'NQ'
+                                    ? 'NQ'
+                                    : lineTotal === null
+                                      ? '-'
+                                      : formatIdr(lineTotal)}
                               </div>
                               {isLowestPrice && (
                                 <div className="no-print text-[9px] font-sans font-semibold text-emerald-700 leading-none">
@@ -1122,7 +1287,7 @@ export const BidSheet: React.FC<BidSheetProps> = ({
               </td>
             </tr>
 
-            {/* Commercial Terms Rows (auto-wrapping textareas so terms never clip) */}
+            {/* Commercial Terms Rows (auto-wrapping textareas + unclear warnings + fixed-discount conditions) */}
             {COMMERCIAL_TERM_ROWS.map((term, tIdx) => {
               const gridRow = bidCase.items.length + tIdx;
               return (
@@ -1137,12 +1302,25 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                   <td className="px-1 py-1 bg-slate-300/80 readonly-cell" />
                   {bidCase.vendors.map((vendor, vIdx) => {
                     const isWinnerCol = singleWinnerId === vendor.id;
+                    const vt = evaluation.vendorTotals[vendor.id];
+                    const isUnclearCell =
+                      (term.key === 'discount' && vt?.discountParseStatus === 'unclear') ||
+                      (term.key === 'transportationCosts' && vt?.transportParseStatus === 'unclear');
+                    const isFixedDiscount = term.key === 'discount' && vt?.discountKind === 'fixed';
+                    const currentRule: FixedDiscountRule = vendor.fixedDiscountRule || {
+                      condition: 'always',
+                    };
+
                     return (
                       <td
                         key={`${term.key}-${vendor.id}`}
                         colSpan={2}
                         className={`px-1.5 py-1 text-center align-middle ${
-                          isWinnerCol ? 'bg-[#FEF08A] winner-col-cell' : 'bg-white'
+                          isUnclearCell
+                            ? 'bg-amber-50 ring-1 ring-inset ring-amber-400'
+                            : isWinnerCol
+                              ? 'bg-[#FEF08A] winner-col-cell'
+                              : 'bg-white'
                         }`}
                       >
                         <AutoWrapCell
@@ -1155,6 +1333,54 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                           placeholder={term.placeholder}
                           className="text-center text-[11px] py-0.5"
                         />
+                        {isUnclearCell && (
+                          <div className="no-print mt-0.5 inline-flex items-center justify-center gap-1 text-[9px] font-semibold text-amber-800">
+                            <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                            <span>Unclear — enter IDR or Free/Included</span>
+                          </div>
+                        )}
+                        {isFixedDiscount && (
+                          <div className="no-print mt-1 pt-1 border-t border-slate-200/80 flex flex-wrap items-center justify-center gap-1 text-[9px] text-slate-700">
+                            <select
+                              aria-label={`Fixed discount condition for ${vendor.name}`}
+                              value={currentRule.condition}
+                              onChange={(e) => {
+                                const condition = e.target.value as FixedDiscountCondition;
+                                updateVendorFixedDiscountRule(vendor.id, {
+                                  condition,
+                                  minSubtotalIdr:
+                                    condition === 'min_subtotal'
+                                      ? currentRule.minSubtotalIdr ?? 0
+                                      : undefined,
+                                });
+                              }}
+                              className="px-1 py-0.5 text-[9px] bg-white border border-slate-300 rounded-sm text-slate-800"
+                            >
+                              <option value="always">Rule: Always apply</option>
+                              <option value="full_award_only">Rule: Full award only</option>
+                              <option value="min_subtotal">Rule: Min. subtotal</option>
+                              <option value="prorated">Rule: Pro-rated</option>
+                            </select>
+                            {currentRule.condition === 'min_subtotal' && (
+                              <input
+                                type="number"
+                                min={0}
+                                step="10000"
+                                aria-label={`Minimum subtotal IDR for ${vendor.name} fixed discount`}
+                                value={currentRule.minSubtotalIdr ?? ''}
+                                onChange={(e) =>
+                                  updateVendorFixedDiscountRule(vendor.id, {
+                                    condition: 'min_subtotal',
+                                    minSubtotalIdr:
+                                      e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)),
+                                  })
+                                }
+                                placeholder="Min IDR"
+                                className="w-20 px-1 py-0.5 text-[9px] font-num text-right bg-white border border-slate-300 rounded-sm"
+                              />
+                            )}
+                          </div>
+                        )}
                       </td>
                     );
                   })}
@@ -1218,8 +1444,15 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                       ariaLabel="1 USD ="
                       value={bidCase.forexUsd ? String(bidCase.forexUsd) : ''}
                       onChange={(raw) => {
-                        const v = raw.replace(/[^0-9.]/g, '');
-                        updateMeta('forexUsd', v ? Number(v) : 0);
+                        const trimmed = raw.trim();
+                        if (!trimmed) {
+                          updateMeta('forexUsd', 0);
+                          return;
+                        }
+                        const parsed = parseNumericCurrency(trimmed);
+                        if (parsed !== null && parsed >= 0) {
+                          updateMeta('forexUsd', parsed);
+                        }
                       }}
                       placeholder="-"
                       className="bid-sheet-cell-input w-20 text-right font-num text-[11px]"
@@ -1275,8 +1508,15 @@ export const BidSheet: React.FC<BidSheetProps> = ({
                       ariaLabel="1 EUR ="
                       value={bidCase.forexEur ? String(bidCase.forexEur) : ''}
                       onChange={(raw) => {
-                        const v = raw.replace(/[^0-9.]/g, '');
-                        updateMeta('forexEur', v ? Number(v) : 0);
+                        const trimmed = raw.trim();
+                        if (!trimmed) {
+                          updateMeta('forexEur', 0);
+                          return;
+                        }
+                        const parsed = parseNumericCurrency(trimmed);
+                        if (parsed !== null && parsed >= 0) {
+                          updateMeta('forexEur', parsed);
+                        }
                       }}
                       placeholder="-"
                       className="bid-sheet-cell-input w-20 text-right font-num text-[11px]"
@@ -1457,27 +1697,32 @@ export const BidSheet: React.FC<BidSheetProps> = ({
             </div>
           </div>
           <ol className="space-y-1 text-[11px]">
-            {bidCase.justifications.map((pt, idx) => (
-              <li key={idx} className="flex items-start gap-1.5 group">
-                <span className="font-bold font-num mt-0.5 shrink-0">{idx + 1}.</span>
-                <AutoWrapCell
-                  ariaLabel={`Justification point ${idx + 1}`}
-                  value={pt}
-                  onChange={(val) => updateJustification(idx, val)}
-                  className="py-0.5 text-[11px] border-b border-transparent hover:border-slate-200 focus:border-blue-400"
-                />
-                {bidCase.justifications.length > 1 && (
+            {bidCase.justifications.length === 0 ? (
+              <li className="no-print text-[11px] italic text-slate-400 py-1">
+                No justification points yet. Click &ldquo;Add Point&rdquo; or &ldquo;Sync Default&rdquo;.
+              </li>
+            ) : (
+              bidCase.justifications.map((pt, idx) => (
+                <li key={idx} className="flex items-start gap-1.5 group">
+                  <span className="font-bold font-num mt-0.5 shrink-0">{idx + 1}.</span>
+                  <AutoWrapCell
+                    ariaLabel={`Justification point ${idx + 1}`}
+                    value={pt}
+                    onChange={(val) => updateJustification(idx, val)}
+                    className="py-0.5 text-[11px] border-b border-transparent hover:border-slate-200 focus:border-blue-400"
+                  />
                   <button
                     type="button"
                     onClick={() => removeJustificationPoint(idx)}
                     aria-label={`Remove justification point ${idx + 1}`}
-                    className="no-print opacity-0 group-hover:opacity-100 focus:opacity-100 text-slate-400 hover:text-rose-600 p-0.5 shrink-0"
+                    title="Delete row"
+                    className="no-print text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded p-1 shrink-0 transition-colors cursor-pointer"
                   >
-                    <Trash2 className="w-3 h-3" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
-                )}
-              </li>
-            ))}
+                </li>
+              ))
+            )}
           </ol>
         </div>
       </div>
@@ -1521,6 +1766,64 @@ export const BidSheet: React.FC<BidSheetProps> = ({
               </tr>
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Incomplete / Unclear Vendor Confirmation Modal */}
+      {pendingVendorWarning && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="incomplete-vendor-warning-title"
+          data-testid="incomplete-vendor-warning-modal"
+        >
+          <div className="bg-white border border-slate-200 rounded-md shadow-xl max-w-md w-full p-5 text-slate-900">
+            <div className="flex items-start gap-3">
+              <div className="w-8 h-8 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2
+                  id="incomplete-vendor-warning-title"
+                  className="text-sm font-bold text-slate-900"
+                >
+                  Select incomplete vendor?
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">
+                  <strong>{pendingVendorWarning.vendorName}</strong> has unresolved bid issues:
+                </p>
+                <ul className="mt-2 space-y-1 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2 list-disc list-inside">
+                  {pendingVendorWarning.reasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+                <p className="text-[11px] text-slate-500 mt-2">
+                  Only items with valid numeric quotes will be awarded to this vendor; unquoted items will remain unawarded or stay with their current vendor.
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingVendorWarning(null)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = pendingVendorWarning.vendorId;
+                  setPendingVendorWarning(null);
+                  applyVendorAllItemsToggle(targetId);
+                }}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded"
+              >
+                Select Anyway
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

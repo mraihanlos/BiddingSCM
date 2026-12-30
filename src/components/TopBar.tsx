@@ -4,12 +4,21 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  LogIn,
+  LogOut,
   Printer,
   Settings,
   Sparkles,
   Database,
 } from 'lucide-react';
 import type { AppView, WorkflowStage } from '../types/bid';
+
+export interface TopBarAuthUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string | null;
+}
 
 interface TopBarProps {
   activeView: AppView;
@@ -24,8 +33,11 @@ interface TopBarProps {
   onOpenSettings: () => void;
   copilotOpen: boolean;
   onToggleCopilot: () => void;
-  savedIndicator: string;
   vendorDirectoryCount: number;
+  authUser: TopBarAuthUser | null;
+  authBusy: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
 }
 
 const STAGES: Array<{ id: WorkflowStage; short: string; label: string }> = [
@@ -46,18 +58,23 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenSettings,
   copilotOpen,
   onToggleCopilot,
-  savedIndicator,
   vendorDirectoryCount,
+  authUser,
+  authBusy,
+  onSignIn,
+  onSignOut,
 }) => {
+  const userLabel = authUser?.displayName || authUser?.email || '';
+  const userInitial = (userLabel.trim()[0] || 'U').toUpperCase();
+
   return (
     <div className="no-print sticky top-0 z-30 bg-white border-b border-slate-200">
       {/* Top 3-zone bar */}
-      <header className="flex items-center justify-between gap-8 px-5 h-14 border-b border-slate-200">
+      <header className="flex items-center justify-between gap-4 px-5 h-14 border-b border-slate-200">
         {/* Zone 1: Single-element Brand Title */}
         <button
           type="button"
           onClick={() => onSelectView('workspace')}
-          title={savedIndicator}
           className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-blue-800 transition-colors"
         >
           PO Bid Analysis Suite
@@ -123,7 +140,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </nav>
 
-        {/* Zone 3: Primary Actions */}
+        {/* Zone 3: Primary Actions & Account */}
         <div className="flex items-center gap-2 shrink-0">
           {activeView === 'workspace' && (
             <>
@@ -149,6 +166,51 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span>Print A4</span>
               </button>
             </>
+          )}
+
+          <div className="h-5 w-px bg-slate-200 mx-0.5" aria-hidden="true" />
+
+          {authUser ? (
+            <div className="inline-flex items-center gap-1.5 pl-1 pr-1 py-1 rounded-md border border-slate-200 bg-slate-50 shrink-0">
+              {authUser.photoURL ? (
+                <img
+                  src={authUser.photoURL}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="w-5 h-5 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-blue-700 text-white text-[10px] font-bold shrink-0">
+                  {userInitial}
+                </span>
+              )}
+              <span
+                title={authUser.email || authUser.displayName}
+                className="text-xs font-medium text-slate-700 max-w-[120px] truncate hidden xl:inline"
+              >
+                {userLabel}
+              </span>
+              <button
+                type="button"
+                onClick={onSignOut}
+                disabled={authBusy}
+                title="Sign out"
+                aria-label="Sign out"
+                className="inline-flex items-center justify-center p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-colors disabled:opacity-50"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onSignIn}
+              disabled={authBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <LogIn className="w-3.5 h-3.5 text-blue-700" />
+              <span>{authBusy ? 'Signing in...' : 'Sign in'}</span>
+            </button>
           )}
         </div>
       </header>

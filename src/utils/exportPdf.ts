@@ -4,6 +4,7 @@ import type { AppSettings, BidCase, EvaluationSummary } from '../types/bid';
 import {
   computeVendorLineTotal,
   formatIdr,
+  formatUnitPrice,
   formatUsd,
   getDisplayRowNumbers,
   parseQuoteUnitPrice,
@@ -113,12 +114,32 @@ export function exportBidCaseToPdf(
       const parsed = parseQuoteUnitPrice(item.quotes[v.id]?.unitPrice);
       const tot = computeVendorLineTotal(item, v.id);
       row.push({
-        content: parsed.kind === 'nq' ? 'NQ' : parsed.kind === 'number' ? formatIdr(parsed.value) : '-',
-        styles: { halign: parsed.kind === 'nq' ? 'center' : 'right', fillColor: fill },
+        content:
+          parsed.kind === 'nq'
+            ? 'NQ'
+            : parsed.kind === 'invalid'
+              ? parsed.raw
+              : parsed.kind === 'number'
+                ? formatUnitPrice(parsed.value)
+                : '-',
+        styles: {
+          halign: parsed.kind === 'nq' || parsed.kind === 'invalid' ? 'center' : 'right',
+          fillColor: fill,
+        },
       });
       row.push({
-        content: tot === 'NQ' ? 'NQ' : tot === null ? '-' : formatIdr(tot),
-        styles: { halign: tot === 'NQ' ? 'center' : 'right', fillColor: fill },
+        content:
+          tot === 'NQ'
+            ? 'NQ'
+            : tot === 'INVALID'
+              ? 'INVALID'
+              : tot === null
+                ? '-'
+                : formatIdr(tot),
+        styles: {
+          halign: tot === 'NQ' || tot === 'INVALID' ? 'center' : 'right',
+          fillColor: fill,
+        },
       });
     });
     bodyRows.push(row);

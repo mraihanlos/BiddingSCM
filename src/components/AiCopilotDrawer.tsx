@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { AppSettings, BidCase, EvaluationSummary } from '../types/bid';
 import {
+  applyParsedQuotationToCase,
   buildAwardEmailTemplate,
   buildDefaultJustifications,
   buildRegretEmailTemplate,
@@ -209,44 +210,10 @@ export const AiCopilotDrawer: React.FC<AiCopilotDrawerProps> = ({
 
   const handleApplyParsedQuotation = () => {
     if (!parsePreview || !parseVendorId) return;
-    const quoteMap = new Map(parsePreview.itemQuotes.map((q) => [q.itemId, q.unitPrice]));
-
-    onUpdateCase((prev) => ({
-      ...prev,
-      vendors: prev.vendors.map((v) => {
-        if (v.id !== parseVendorId) return v;
-        return {
-          ...v,
-          name: parsePreview.vendorName?.trim() ? parsePreview.vendorName.trim() : v.name,
-          terms: {
-            note: parsePreview.terms.note || v.terms.note,
-            deliveryDate: parsePreview.terms.deliveryDate || v.terms.deliveryDate,
-            termOfPayment: parsePreview.terms.termOfPayment || v.terms.termOfPayment,
-            discount: parsePreview.terms.discount || v.terms.discount,
-            warranty: parsePreview.terms.warranty || v.terms.warranty,
-            validityOffers: parsePreview.terms.validityOffers || v.terms.validityOffers,
-            transportationCosts:
-              parsePreview.terms.transportationCosts || v.terms.transportationCosts,
-          },
-        };
-      }),
-      items: prev.items.map((it) => {
-        const extracted = quoteMap.get(it.id);
-        if (extracted === undefined) return it;
-        return {
-          ...it,
-          quotes: {
-            ...it.quotes,
-            [parseVendorId]: {
-              unitPrice: extracted,
-              initialUnitPrice: extracted,
-            },
-          },
-        };
-      }),
-    }));
-
-    setParseAppliedMsg('Extracted quotation prices and commercial terms applied to the sheet.');
+    onUpdateCase((prev) => applyParsedQuotationToCase(prev, parseVendorId, parsePreview));
+    setParseAppliedMsg(
+      'Extracted quotation prices and commercial terms applied (original baseline prices preserved).'
+    );
   };
 
   const handleDraftNegotiation = async () => {
